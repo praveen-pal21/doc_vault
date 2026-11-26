@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <title>Doc Vault</title>
+  <title>Praveen Pal · Doc Vault</title>
   <meta name="theme-color" content="#2563eb">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
@@ -15,10 +15,10 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22"> Doc Vault</div>
+    <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22"> <span>Doc Vault <span class="owner">Praveen Pal</span></span></div>
     <div id="topbar-actions" class="topbar-actions" hidden>
       <span id="usage" class="usage"></span>
-      <button type="button" id="btn-change-pw" class="ghost">Change password</button>
+      <button type="button" id="btn-change-pw" class="ghost">Security</button>
       <button type="button" id="btn-lock" class="ghost">Lock</button>
     </div>
   </header>
@@ -33,16 +33,22 @@
 
     <!-- First-time setup -->
     <section id="screen-setup" class="screen card narrow" hidden>
-      <h1>Create your vault</h1>
+      <h1>Welcome, Praveen Pal</h1>
+      <p class="lead">Let’s create your private vault.</p>
       <p>Choose a <strong>master password</strong>. Your files are encrypted with it on this device before they are uploaded. Cloudflare, and anyone else, sees only scrambled data.</p>
       <form id="form-setup" novalidate>
         <label>Master password
           <input type="password" id="setup-pw" autocomplete="new-password" required>
         </label>
+        <div class="meter" id="meter-setup" aria-live="polite"><div class="meter-bar"><span></span></div><p class="meter-text"></p></div>
         <label>Confirm master password
           <input type="password" id="setup-pw2" autocomplete="new-password" required>
         </label>
-        <p class="hint">At least 12 characters. A short sentence you'll remember works well.</p>
+        <p class="hint">Use 4–5 random words, like <code>tiger-lamp-river-cloud-mango</code>. It must be rated <strong>Strong</strong> or better.</p>
+        <label id="setup-code-row" hidden>Setup code
+          <input type="text" id="setup-code" autocomplete="off" spellcheck="false" autocapitalize="off">
+          <span class="hint">The one-time code you set as <code>SETUP_CODE</code> in Cloudflare.</span>
+        </label>
         <p class="error" id="setup-error" role="alert"></p>
         <button type="submit" class="primary" id="btn-setup">Create vault</button>
       </form>
@@ -50,8 +56,9 @@
 
     <!-- Recovery code (shown once) -->
     <section id="screen-recovery-code" class="screen card narrow" hidden>
-      <h1>Save your recovery code</h1>
-      <p>If you forget your master password, this code is the <strong>only</strong> way back in. Write it on paper or store it offline. It won't be shown again.</p>
+      <h1 id="recovery-title">Save your recovery code</h1>
+      <p id="recovery-intro"></p>
+      <p class="warn-box"><strong>This code alone unlocks your vault.</strong> Keep it on paper or offline, never in email, chat, photos or cloud notes.</p>
       <code id="recovery-code" class="recovery-code"></code>
       <div class="row">
         <button type="button" id="btn-copy-code">Copy</button>
@@ -63,7 +70,8 @@
 
     <!-- Unlock -->
     <section id="screen-unlock" class="screen card narrow" hidden>
-      <h1>Unlock your vault</h1>
+      <h1>Welcome back, Praveen</h1>
+      <p class="lead">Enter your master password to unlock your vault.</p>
       <form id="form-unlock" novalidate>
         <label>Master password
           <input type="password" id="unlock-pw" autocomplete="current-password" required>
@@ -84,6 +92,7 @@
         <label>New master password
           <input type="password" id="recover-pw" autocomplete="new-password" required>
         </label>
+        <div class="meter" id="meter-recover" aria-live="polite"><div class="meter-bar"><span></span></div><p class="meter-text"></p></div>
         <label>Confirm new master password
           <input type="password" id="recover-pw2" autocomplete="new-password" required>
         </label>
@@ -95,8 +104,23 @@
 
     <!-- Main vault -->
     <section id="screen-main" class="screen" hidden>
+      <div id="security-alert" class="alert danger" role="alert" hidden>
+        <strong>Your master password is weak.</strong> It could be guessed. Please change it to 4–5 random words.
+        <button type="button" id="btn-security-change">Change password</button>
+      </div>
+      <div id="rotation-alert" class="alert warn" role="alert" hidden>
+        <strong>A key rotation didn’t finish.</strong> Some items still use the old key. Finish it now. It continues where it stopped.
+        <button type="button" id="btn-rotation-resume">Finish now</button>
+      </div>
+      <p class="status" id="main-status" aria-live="polite"></p>
       <div id="alerts"></div>
 
+      <div class="tabs" role="tablist" aria-label="Vault sections">
+        <button type="button" role="tab" id="tab-docs" aria-selected="true" aria-controls="panel-docs">📄 Documents</button>
+        <button type="button" role="tab" id="tab-pass" aria-selected="false" aria-controls="panel-pass">🔑 Passwords</button>
+      </div>
+
+      <div id="panel-docs" role="tabpanel" aria-labelledby="tab-docs">
       <section class="card">
         <h2>Upload documents</h2>
         <form id="form-upload" novalidate>
@@ -136,8 +160,55 @@
         <p id="list-empty" class="empty" hidden></p>
         <ul id="file-list" class="file-list"></ul>
       </section>
+      </div>
+
+      <div id="panel-pass" role="tabpanel" aria-labelledby="tab-pass" hidden>
+        <section class="card">
+          <div class="toolbar">
+            <h2>My passwords</h2>
+            <input type="search" id="pw-search" placeholder="Search name, username, website" aria-label="Search passwords">
+            <button type="button" class="primary" id="btn-add-pass">+ Add password</button>
+          </div>
+          <p class="status" id="pw-status" aria-live="polite"></p>
+          <p id="pw-empty" class="empty" hidden></p>
+          <ul id="pw-list" class="file-list"></ul>
+        </section>
+      </div>
     </section>
   </main>
+
+  <footer class="site-footer">Praveen Pal’s private vault · encrypted on this device</footer>
+
+  <!-- Add / edit saved password -->
+  <dialog id="dlg-pass">
+    <form id="form-pass" method="dialog" novalidate>
+      <h2 id="pass-dlg-title">Add password</h2>
+      <label>Name
+        <input type="text" id="pass-name" maxlength="120" placeholder="e.g. Gmail, SBI NetBanking" required>
+      </label>
+      <label>Username / email <span class="optional">(optional)</span>
+        <input type="text" id="pass-user" maxlength="200" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <label>Password
+        <span class="pass-row">
+          <input type="password" id="pass-secret" maxlength="500" autocomplete="new-password" spellcheck="false">
+          <button type="button" id="btn-pass-toggle">Show</button>
+          <button type="button" id="btn-pass-generate">Generate</button>
+        </span>
+      </label>
+      <label>Website <span class="optional">(optional)</span>
+        <input type="text" id="pass-url" maxlength="300" placeholder="e.g. https://mail.google.com" autocapitalize="off" spellcheck="false">
+      </label>
+      <label>Notes <span class="optional">(optional)</span>
+        <textarea id="pass-notes" maxlength="1000" rows="3" placeholder="e.g. security question answers, PIN hint, account number"></textarea>
+      </label>
+      <p class="error" id="pass-error" role="alert"></p>
+      <div class="dlg-foot">
+        <button type="button" id="btn-pass-cancel">Cancel</button>
+        <button type="submit" class="primary" id="btn-pass-save">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Preview -->
   <dialog id="dlg-preview" class="dlg-wide">
@@ -167,14 +238,82 @@
     </form>
   </dialog>
 
+  <!-- Security -->
+  <dialog id="dlg-security">
+    <div class="dlg-head">
+      <h2>Security</h2>
+      <button type="button" class="ghost" id="btn-sec-close" aria-label="Close">✕</button>
+    </div>
+
+    <div id="sec-menu">
+      <div class="sec-item">
+        <div><strong>Change master password</strong><p class="hint">Logs out every other device.</p></div>
+        <button type="button" id="sec-change-pw">Change</button>
+      </div>
+      <div class="sec-item">
+        <div><strong>New recovery code</strong><p class="hint">If your recovery code may have been seen. The old code stops working at once.</p></div>
+        <button type="button" id="sec-new-rc">Create</button>
+      </div>
+      <div class="sec-item">
+        <div><strong>Rotate all keys</strong><p class="hint">If someone may have got into your vault. Re-encrypts everything with a new key, gives you a new recovery code, and logs out and forgets every other device. Takes a few minutes for large vaults.</p></div>
+        <button type="button" id="sec-rotate" class="danger">Rotate</button>
+      </div>
+      <div class="sec-item">
+        <div><strong>Log out other devices</strong><p class="hint">Ends other sessions and forgets other trusted devices.</p></div>
+        <button type="button" id="sec-forget">Log out others</button>
+      </div>
+    </div>
+
+    <form id="sec-confirm" novalidate hidden>
+      <p id="sec-confirm-text"></p>
+      <label>Current master password
+        <input type="password" id="sec-pw" autocomplete="current-password" required>
+      </label>
+      <p class="error" id="sec-error" role="alert"></p>
+      <div class="dlg-foot">
+        <button type="button" id="sec-back">Back</button>
+        <button type="submit" class="primary" id="sec-go">Continue</button>
+      </div>
+    </form>
+
+    <div id="sec-code" hidden>
+      <p><strong>Your new recovery code:</strong></p>
+      <code id="sec-code-value" class="recovery-code"></code>
+      <p class="warn-box"><strong>This code alone unlocks your vault.</strong> Keep it on paper or offline, never in email, chat, photos or cloud notes.</p>
+      <div class="row">
+        <button type="button" id="sec-code-copy">Copy</button>
+        <button type="button" id="sec-code-download">Download as .txt</button>
+      </div>
+      <label class="check"><input type="checkbox" id="sec-code-saved"> I have saved this new recovery code</label>
+      <p class="error" id="sec-code-error" role="alert"></p>
+      <div class="dlg-foot">
+        <button type="button" id="sec-code-cancel">Cancel</button>
+        <button type="button" class="primary" id="sec-code-continue" disabled>Continue</button>
+      </div>
+    </div>
+
+    <div id="sec-progress" hidden>
+      <p id="sec-progress-text">Working…</p>
+      <progress id="sec-progress-bar" max="100" value="0"></progress>
+      <p class="hint">Keep this page open. If it gets interrupted, unlock again and press “Finish now”.</p>
+    </div>
+
+    <div id="sec-done" hidden>
+      <p id="sec-done-text"></p>
+      <p class="error" id="sec-done-error" role="alert"></p>
+      <div class="dlg-foot"><button type="button" class="primary" id="sec-done-ok">Done</button></div>
+    </div>
+  </dialog>
+
   <!-- Change password -->
   <dialog id="dlg-password">
     <form id="form-password" method="dialog" novalidate>
       <h2>Change master password</h2>
       <label>Current password <input type="password" id="pw-current" autocomplete="current-password" required></label>
       <label>New password <input type="password" id="pw-new" autocomplete="new-password" required></label>
+      <div class="meter" id="meter-change" aria-live="polite"><div class="meter-bar"><span></span></div><p class="meter-text"></p></div>
       <label>Confirm new password <input type="password" id="pw-new2" autocomplete="new-password" required></label>
-      <p class="hint">Your recovery code keeps working after a password change.</p>
+      <p class="hint">Any other devices will be logged out. Your recovery code keeps working.</p>
       <p class="error" id="pw-error" role="alert"></p>
       <div class="dlg-foot">
         <button type="button" id="btn-pw-cancel">Cancel</button>

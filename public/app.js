@@ -1,19 +1,27 @@
 import {
-  createVault, unlockWithPassword, changePassword, recoverWithCode, getAuthToken,
+  createVault, deriveLogin, unwrapVaultKey, newPasswordFields, toSessionKey,
+  legacyUnlock, upgradeFields,
+  newVaultKey, wrapWithEncKey, newRecoveryFields, sealOldKey, openOldKey,
   encryptBytes, decryptBytes, encryptJson, decryptJson, randomId,
 } from "/crypto.js";
 
 const CATEGORIES = ["Identity", "Finance", "Medical", "Education", "Property", "Vehicle", "Insurance", "Work", "Other"];
 const MAX_FILE_BYTES = 24 * 1024 * 1024;
 const MIN_PASSWORD = 12;
+const MIN_SCORE = 3; // zxcvbn score 0–4; 3 = "safely unguessable" for offline-slow hashing
 const AUTO_LOCK_MS = 10 * 60 * 1000;
 const EXPIRY_WARN_DAYS = 60;
 
 const $ = (id) => document.getElementById(id);
 
-let vaultRecord = null; // wrapped keys from the server (safe to hold)
-let vaultKey = null;    // CryptoKey while unlocked, null when locked
-let authToken = null;   // server access token while unlocked
+let vaultParams = null; // public { version, kdf_iterations, pw_salt, rc_salt } (+ old fields for version 1)
+let vaultKey = null;    // key for NEW data while unlocked (null when locked)
+let keyRing = {};       // every vault key this session can read, by epoch
+let epoch = 1;          // current key epoch
+let pendingEpoch = null; // set while a key rotation is unfinished
+let sessionGen = 0;     // bumps on lock, so late async results are ignored
+let authToken = null;   // session token while unlocked
+let setupCodeRequired = false;
 let files = [];         // [{ id, size, created_at, file_iv, meta }]
 let storageLimit = 9 * 1024 ** 3;
 let selectedFiles = [];
@@ -32,19 +40,49 @@ async function api(path, options = {}) {
       headers: { "X-Vault-Client": "1", ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}), ...(options.headers || {}) },
     });
   } catch {
-    throw new Error("Network error. Your login may have expired — reload the page.");
+    throw new Error("Network error. Check your internet connection.");
   }
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
-    try { message = (await res.json()).error || message; } catch {}
-    const err = new Error(message);
+    let body = {};
+    try { body = await res.json(); } catch {}
+    if (res.status === 401 && body.error === "session_expired" && vaultKey) {
+      lock("Your session ended. Please unlock again.");
+    }
+    const err = new Error(body.message || body.error || `Request failed (${res.status})`);
     err.status = res.status;
+    err.body = body;
     throw err;
   }
   return res;
 }
 
-const jsonBody = (data) => ({ headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+const keyFor = (e) => keyRing[e || epoch];
+const writeEpoch = () => pendingEpoch || epoch;
+
+function setKeys(ring, current, pending = null) {
+  keyRing = ring;
+  epoch = current;
+  pendingEpoch = pending;
+  vaultKey = keyRing[writeEpoch()];
+}
+
+// Unlocks the keys in a /api/login (or similar) response.
+async function applyLogin(res, encKey) {
+  const main = await unwrapVaultKey(encKey, res.iv, res.wrapped);
+  if (res.old) {
+    // Recovery with the NEW code during an unfinished rotation.
+    const old = await openOldKey(main, res.old.iv, res.old.ct);
+    setKeys({ [res.old.epoch]: old, [res.epoch]: main }, res.old.epoch, res.epoch);
+  } else if (res.pending) {
+    const next = await unwrapVaultKey(encKey, res.pending.iv, res.pending.wrapped);
+    setKeys({ [res.epoch]: main, [res.pending.epoch]: next }, res.epoch, res.pending.epoch);
+  } else {
+    setKeys({ [res.epoch]: main }, res.epoch);
+  }
+  authToken = res.token;
+}
+
+const jsonBody = (data, headers = {}) => ({ headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(data) });
 
 function uploadWithProgress(id, body, headers, onProgress) {
   return new Promise((resolve, reject) => {
@@ -58,9 +96,13 @@ function uploadWithProgress(id, body, headers, onProgress) {
       if (xhr.status >= 200 && xhr.status < 300) return resolve(JSON.parse(xhr.responseText));
       let message = `Upload failed (${xhr.status})`;
       try { message = JSON.parse(xhr.responseText).error || message; } catch {}
+      if (xhr.status === 401) {
+        lock("Your session ended. Please unlock again.");
+        message = "Your session ended. Please unlock again.";
+      }
       reject(new Error(message));
     };
-    xhr.onerror = () => reject(new Error("Network error during upload. Your login may have expired — reload the page."));
+    xhr.onerror = () => reject(new Error("Network error during upload. Check your internet connection."));
     xhr.send(new Blob([body]));
   });
 }
@@ -70,8 +112,9 @@ function uploadWithProgress(id, body, headers, onProgress) {
 function show(screenId) {
   for (const s of document.querySelectorAll(".screen")) s.hidden = s.id !== screenId;
   $("topbar-actions").hidden = screenId !== "screen-main";
-  const first = $(screenId).querySelector("input:not([type=hidden]):not(.visually-hidden)");
+  const first = $(screenId).querySelector("input:not([type=hidden]):not(.visually-hidden):not([type=checkbox])");
   if (first && screenId !== "screen-main") first.focus();
+  if (["screen-setup", "screen-recover"].includes(screenId)) loadZxcvbn().catch(() => {});
 }
 
 function setBusy(button, busy, label) {
@@ -85,10 +128,92 @@ function setBusy(button, busy, label) {
   }
 }
 
-function passwordProblem(pw, pw2) {
+// ================================================================ Password strength (zxcvbn, bundled)
+
+let zxcvbnPromise = null;
+function loadZxcvbn() {
+  if (!zxcvbnPromise) {
+    zxcvbnPromise = new Promise((resolve, reject) => {
+      if (window.zxcvbn) return resolve(window.zxcvbn);
+      const s = document.createElement("script");
+      s.src = "/vendor/zxcvbn.js";
+      s.onload = () => resolve(window.zxcvbn);
+      s.onerror = () => {
+        zxcvbnPromise = null;
+        reject(new Error("Couldn't load the password checker. Check your connection and try again."));
+      };
+      document.head.append(s);
+    });
+  }
+  return zxcvbnPromise;
+}
+
+// Words a guesser would try first for this vault.
+const OWNER_WORDS = ["praveen", "pal", "praveenpal", "doc", "vault", "docvault", "password", "master"];
+const STRENGTH_LABELS = ["Very weak", "Weak", "Fair", "Strong", "Very strong"];
+
+async function checkStrength(pw) {
+  const zxcvbn = await loadZxcvbn();
+  return zxcvbn(pw.slice(0, 100), OWNER_WORDS);
+}
+
+function strengthAdvice(result) {
+  const parts = [];
+  if (result.feedback.warning) parts.push(result.feedback.warning.replace(/\.?$/, "."));
+  parts.push(...result.feedback.suggestions);
+  if (!parts.length) parts.push("Add more words, or use a longer phrase.");
+  return parts.join(" ");
+}
+
+function attachMeter(inputId, meterId) {
+  const input = $(inputId), meter = $(meterId);
+  const update = async () => {
+    const pw = input.value;
+    if (!pw) {
+      meter.dataset.score = "";
+      meter.querySelector(".meter-text").textContent = "";
+      return;
+    }
+    try {
+      const r = await checkStrength(pw);
+      if (input.value !== pw) return; // typed more meanwhile
+      const score = pw.length < MIN_PASSWORD ? Math.min(r.score, 1) : r.score;
+      meter.dataset.score = String(score);
+      const label = STRENGTH_LABELS[score];
+      meter.querySelector(".meter-text").textContent =
+        score >= MIN_SCORE ? `${label}.` : `${label}: ${pw.length < MIN_PASSWORD ? `use at least ${MIN_PASSWORD} characters. ` : ""}${strengthAdvice(r)}`;
+    } catch (err) {
+      meter.querySelector(".meter-text").textContent = err.message;
+    }
+  };
+  input.addEventListener("input", update);
+}
+
+function resetMeter(meterId) {
+  $(meterId).dataset.score = "";
+  $(meterId).querySelector(".meter-text").textContent = "";
+}
+
+/** Returns "" if the new password is acceptable, otherwise the reason. */
+async function passwordProblem(pw, pw2) {
   if (pw.length < MIN_PASSWORD) return `Use at least ${MIN_PASSWORD} characters.`;
   if (pw !== pw2) return "The passwords don't match.";
+  let r;
+  try {
+    r = await checkStrength(pw);
+  } catch (err) {
+    return err.message;
+  }
+  if (r.score < MIN_SCORE) return `This password is too easy to guess. ${strengthAdvice(r)}`;
   return "";
+}
+
+// Shown after unlocking with a password that would not be accepted today.
+async function warnIfWeak(pw) {
+  try {
+    const r = pw.length < MIN_PASSWORD ? { score: 0 } : await checkStrength(pw);
+    $("security-alert").hidden = r.score >= MIN_SCORE;
+  } catch {}
 }
 
 // ================================================================ Init
@@ -98,15 +223,22 @@ async function init() {
     for (const c of CATEGORIES) select.append(new Option(c, c));
   }
   $("up-category").value = "Identity";
+  attachMeter("setup-pw", "meter-setup");
+  attachMeter("recover-pw", "meter-recover");
+  attachMeter("pw-new", "meter-change");
   wireEvents();
 
   try {
-    const res = await api("/vault");
-    vaultRecord = await res.json();
+    vaultParams = await (await api("/vault")).json();
     show("screen-unlock");
   } catch (err) {
-    if (err.status === 404) show("screen-setup");
-    else $("loading-text").textContent = `Could not load your vault: ${err.message}`;
+    if (err.status === 404) {
+      setupCodeRequired = Boolean(err.body && err.body.setup_code_required);
+      $("setup-code-row").hidden = !setupCodeRequired;
+      show("screen-setup");
+    } else {
+      $("loading-text").textContent = `Could not load your vault: ${err.message}`;
+    }
   }
 }
 
@@ -115,23 +247,26 @@ async function init() {
 async function onSetup(e) {
   e.preventDefault();
   const pw = $("setup-pw").value, pw2 = $("setup-pw2").value;
-  const problem = passwordProblem(pw, pw2);
-  $("setup-error").textContent = problem;
-  if (problem) return;
+  const code = $("setup-code").value.trim();
+  $("setup-error").textContent = "";
+  if (setupCodeRequired && !code) return ($("setup-error").textContent = "Enter the setup code.");
 
-  setBusy($("btn-setup"), true, "Creating…");
+  setBusy($("btn-setup"), true, "Checking…");
   try {
-    const created = await createVault(pw);
-    const { record, recoveryCode, key } = created;
-    await api("/vault", { method: "POST", ...jsonBody(record) });
-    vaultRecord = record;
-    vaultKey = key;
-    authToken = created.authToken;
+    const problem = await passwordProblem(pw, pw2);
+    if (problem) {
+      $("setup-error").textContent = problem;
+      return;
+    }
+    $("btn-setup").textContent = "Creating…";
+    const { record, recoveryCode, key } = await createVault(pw);
+    const session = await (await api("/vault", { method: "POST", ...jsonBody({ ...record, ...(setupCodeRequired ? { setup_code: code } : {}) }) })).json();
+    authToken = session.token;
+    setKeys({ [session.epoch || 1]: key }, session.epoch || 1);
+    vaultParams = { version: 2, kdf_iterations: record.kdf_iterations, pw_salt: record.pw_salt, rc_salt: record.rc_salt };
     $("form-setup").reset();
-    $("recovery-code").textContent = recoveryCode;
-    $("chk-saved").checked = false;
-    $("btn-recovery-continue").disabled = true;
-    show("screen-recovery-code");
+    resetMeter("meter-setup");
+    showRecoveryCode(recoveryCode, "setup");
   } catch (err) {
     $("setup-error").textContent = err.message;
   } finally {
@@ -139,9 +274,38 @@ async function onSetup(e) {
   }
 }
 
+function showRecoveryCode(code, reason) {
+  const upgrade = reason === "upgrade";
+  $("recovery-title").textContent = upgrade ? "Security upgrade: your NEW recovery code" : "Save your recovery code";
+  $("recovery-intro").textContent = upgrade
+    ? "Your vault now uses a safer login. Your old recovery code no longer works. This new code is the only way back in if you forget your master password. Write it on paper. It won't be shown again."
+    : "If you forget your master password, this code is the only way back in. Write it on paper or store it offline. It won't be shown again.";
+  $("recovery-code").textContent = code;
+  $("chk-saved").checked = false;
+  $("btn-recovery-continue").disabled = true;
+  $("btn-copy-code").textContent = "Copy";
+  show("screen-recovery-code");
+}
+
 function onRecoveryContinue() {
   $("recovery-code").textContent = "";
   enterVault();
+}
+
+// Converts an old (version 1) vault after its password or recovery code was entered.
+async function upgradeLegacy(method, secret, newPassword) {
+  const { vaultKey: oldKey, token } = await legacyUnlock(vaultParams, method, secret); // throws if wrong
+  const { fields, recoveryCode } = await upgradeFields(oldKey, newPassword);
+  const session = await (await api("/vault/upgrade", { method: "POST", ...jsonBody(fields, { Authorization: `Bearer ${token}` }) })).json();
+  authToken = session.token;
+  setKeys({ [session.epoch || 1]: await toSessionKey(oldKey) }, session.epoch || 1);
+  vaultParams = { version: 2, kdf_iterations: fields.kdf_iterations, pw_salt: fields.pw_salt, rc_salt: fields.rc_salt };
+  showRecoveryCode(recoveryCode, "upgrade");
+}
+
+// Always use the current salts: the password may have been changed on another device.
+async function refreshParams() {
+  vaultParams = await (await api("/vault")).json();
 }
 
 async function onUnlock(e) {
@@ -151,14 +315,34 @@ async function onUnlock(e) {
   if (!pw) return;
   setBusy($("btn-unlock"), true, "Unlocking…");
   try {
-    const key = await unlockWithPassword(vaultRecord, pw);
-    authToken = await getAuthToken(key, vaultRecord);
-    vaultKey = key;
+    await refreshParams();
+    if (vaultParams.version === 1) {
+      try {
+        await upgradeLegacy("password", pw, pw);
+      } catch (err) {
+        $("unlock-error").textContent = err.status ? err.message : "Wrong password.";
+        $("unlock-pw").select();
+        return;
+      }
+      $("form-unlock").reset();
+      warnIfWeak(pw);
+      return;
+    }
+    const { encKey, auth } = await deriveLogin(vaultParams, "password", pw);
+    let res;
+    try {
+      res = await (await api("/login", { method: "POST", ...jsonBody({ method: "password", auth }) })).json();
+    } catch (err) {
+      $("unlock-error").textContent = err.message;
+      $("unlock-pw").select();
+      return;
+    }
+    await applyLogin(res, encKey);
     $("form-unlock").reset();
+    warnIfWeak(pw);
     enterVault();
-  } catch {
-    $("unlock-error").textContent = "Wrong password.";
-    $("unlock-pw").select();
+  } catch (err) {
+    $("unlock-error").textContent = err.message || "Something went wrong.";
   } finally {
     setBusy($("btn-unlock"), false);
   }
@@ -167,28 +351,54 @@ async function onUnlock(e) {
 async function onRecover(e) {
   e.preventDefault();
   const code = $("recover-code").value, pw = $("recover-pw").value, pw2 = $("recover-pw2").value;
-  const problem = !code.trim() ? "Enter your recovery code." : passwordProblem(pw, pw2);
-  $("recover-error").textContent = problem;
-  if (problem) return;
+  $("recover-error").textContent = "";
+  if (!code.trim()) return ($("recover-error").textContent = "Enter your recovery code.");
 
   setBusy($("btn-recover"), true, "Checking…");
-  let result;
   try {
-    result = await recoverWithCode(vaultRecord, code, pw);
-  } catch {
-    $("recover-error").textContent = "That recovery code is not correct.";
-    setBusy($("btn-recover"), false);
-    return;
-  }
-  try {
-    authToken = await getAuthToken(result.key, vaultRecord);
-    await api("/vault", { method: "PUT", ...jsonBody(result.update) });
-    Object.assign(vaultRecord, result.update);
-    vaultKey = result.key;
+    const problem = await passwordProblem(pw, pw2);
+    if (problem) {
+      $("recover-error").textContent = problem;
+      return;
+    }
+    await refreshParams();
+    if (vaultParams.version === 1) {
+      try {
+        await upgradeLegacy("recovery", code, pw);
+      } catch (err) {
+        $("recover-error").textContent = err.status ? err.message : "That recovery code is not correct.";
+        return;
+      }
+      $("form-recover").reset();
+      resetMeter("meter-recover");
+      return;
+    }
+
+    const { encKey, auth } = await deriveLogin(vaultParams, "recovery", code);
+    const res = await (await api("/login", { method: "POST", ...jsonBody({ method: "recovery", auth }) })).json();
+    try {
+      await applyLogin(res, encKey);
+      if (pendingEpoch) {
+        // An unfinished key rotation must be completed before the password can change.
+        $("btn-recover").textContent = "Finishing key rotation…";
+        await runRotation((t) => ($("btn-recover").textContent = t));
+      }
+      const fullKey = await unwrapVaultKey(encKey, res.iv, res.wrapped, true);
+      const fields = await newPasswordFields(fullKey, pw);
+      await api("/vault/password", { method: "PUT", ...jsonBody({ ...fields, proof: { method: "recovery", auth } }) });
+      vaultParams.pw_salt = fields.pw_salt;
+      vaultParams.kdf_iterations = fields.kdf_iterations;
+    } catch (err) {
+      authToken = null;
+      setKeys({}, 1);
+      vaultKey = null;
+      throw err;
+    }
     $("form-recover").reset();
+    resetMeter("meter-recover");
     enterVault();
+    $("main-status").textContent = "Your master password was reset. Any other devices were logged out.";
   } catch (err) {
-    authToken = null;
     $("recover-error").textContent = err.message;
   } finally {
     setBusy($("btn-recover"), false);
@@ -198,23 +408,44 @@ async function onRecover(e) {
 function enterVault() {
   lastActivity = Date.now();
   show("screen-main");
+  selectTab("docs");
+  $("main-status").textContent = "";
+  $("rotation-alert").hidden = !pendingEpoch;
   loadFiles();
+  loadPasswords();
 }
 
-function lock() {
+function lock(message = "") {
+  if (authToken) {
+    // End the session on the server too (best effort).
+    fetch("/api/logout", { method: "POST", keepalive: true, headers: { "X-Vault-Client": "1", Authorization: `Bearer ${authToken}` } }).catch(() => {});
+  }
   vaultKey = null;
+  keyRing = {};
+  pendingEpoch = null;
+  sessionGen++;
   authToken = null;
   files = [];
+  passwords = [];
+  clearTimeout(revealTimer);
+  revealedId = null;
+  $("pw-list").replaceChildren();
+  $("pw-status").textContent = "";
+  $("form-pass").reset();
   selectedFiles = [];
   closePreview();
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   $("file-list").replaceChildren();
   $("alerts").replaceChildren();
+  $("security-alert").hidden = true;
+  $("rotation-alert").hidden = true;
+  $("main-status").textContent = "";
   $("selected-files").replaceChildren();
   $("form-upload").reset();
   $("btn-upload").disabled = true;
   $("up-status").textContent = $("up-error").textContent = "";
   show("screen-unlock");
+  $("unlock-error").textContent = message;
 }
 
 // ================================================================ Files
@@ -225,18 +456,18 @@ async function loadFiles() {
   try {
     const data = await (await api("/files")).json();
     storageLimit = data.storage_limit || storageLimit;
-    const key = vaultKey;
+    const gen = sessionGen;
     const out = [];
     for (const row of data.files) {
       let meta;
       try {
-        meta = await decryptJson(key, row.meta_iv, row.meta_ct, `meta:${row.id}`);
+        meta = await decryptJson(keyFor(row.key_epoch), row.meta_iv, row.meta_ct, `meta:${row.id}`);
       } catch {
         meta = { title: "(could not decrypt)", filename: "unknown", category: "Other", broken: true };
       }
       out.push({ ...row, meta });
     }
-    if (key !== vaultKey) return; // locked while loading
+    if (gen !== sessionGen) return; // locked while loading
     files = out;
     render();
   } catch (err) {
@@ -353,6 +584,8 @@ async function onUpload(e) {
       $("up-status").textContent = `Encrypting ${label}…`;
       progress.value = 0;
       const key = vaultKey;
+      const keyEpoch = writeEpoch();
+      const gen = sessionGen;
       const id = randomId();
       const data = await file.arrayBuffer();
       const { iv: fileIv, ct } = await encryptBytes(key, data, `file:${id}`);
@@ -365,11 +598,11 @@ async function onUpload(e) {
       };
       const m = await encryptJson(key, meta, `meta:${id}`);
       $("up-status").textContent = `Uploading ${label}…`;
-      const saved = await uploadWithProgress(id, ct, { "X-Meta-Iv": m.iv, "X-Meta-Ct": m.ct, "X-File-Iv": fileIv }, (p) => {
+      const saved = await uploadWithProgress(id, ct, { "X-Meta-Iv": m.iv, "X-Meta-Ct": m.ct, "X-File-Iv": fileIv, "X-Key-Epoch": String(keyEpoch) }, (p) => {
         progress.value = Math.round(p * 100);
         lastActivity = Date.now();
       });
-      if (key === vaultKey) files.unshift({ id, meta, file_iv: fileIv, size: saved.size, created_at: saved.created_at, updated_at: saved.updated_at });
+      if (gen === sessionGen) files.unshift({ id, meta, file_iv: fileIv, key_epoch: saved.key_epoch, size: saved.size, created_at: saved.created_at, updated_at: saved.updated_at });
       done++;
     } catch (err) {
       errors.push(`${file.name}: ${err.message}`);
@@ -392,7 +625,7 @@ async function onUpload(e) {
 async function fetchDecrypted(f) {
   const res = await api(`/files/${f.id}/content`);
   const ct = await res.arrayBuffer();
-  return decryptBytes(vaultKey, f.file_iv, ct, `file:${f.id}`);
+  return decryptBytes(keyFor(f.key_epoch), f.file_iv, ct, `file:${f.id}`);
 }
 
 const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
@@ -493,7 +726,7 @@ async function onEditSave(e) {
   };
   setBusy($("btn-edit-save"), true, "Saving…");
   try {
-    const m = await encryptJson(vaultKey, meta, `meta:${f.id}`);
+    const m = await encryptJson(keyFor(f.key_epoch), meta, `meta:${f.id}`); // same key as the file itself
     await api(`/files/${f.id}`, { method: "PATCH", ...jsonBody({ meta_iv: m.iv, meta_ct: m.ct }) });
     f.meta = meta;
     $("dlg-edit").close();
@@ -518,30 +751,474 @@ async function deleteFile(f) {
 
 // ---------------------------------------------------------------- change password
 
+// Proves the current password to the server (fresh login), re-locks the same
+// vault key with the new password, and ends every other session.
 async function onChangePassword(e) {
   e.preventDefault();
   const cur = $("pw-current").value, pw = $("pw-new").value, pw2 = $("pw-new2").value;
-  const problem = passwordProblem(pw, pw2);
-  $("pw-error").textContent = problem;
-  if (problem) return;
-  setBusy($("btn-pw-save"), true, "Changing…");
+  $("pw-error").textContent = "";
+  if (!cur) return ($("pw-error").textContent = "Enter your current password.");
+  if (pw === cur) return ($("pw-error").textContent = "The new password must be different.");
+  setBusy($("btn-pw-save"), true, "Checking…");
   try {
-    let update;
-    try {
-      update = await changePassword(vaultRecord, cur, pw);
-    } catch {
-      $("pw-error").textContent = "Current password is wrong.";
+    const problem = await passwordProblem(pw, pw2);
+    if (problem) {
+      $("pw-error").textContent = problem;
       return;
     }
-    await api("/vault", { method: "PUT", ...jsonBody(update) });
-    Object.assign(vaultRecord, update);
+    $("btn-pw-save").textContent = "Changing…";
+    await refreshParams();
+    const { encKey, auth } = await deriveLogin(vaultParams, "password", cur);
+    let res;
+    try {
+      res = await (await api("/login", { method: "POST", ...jsonBody({ method: "password", auth }) })).json();
+    } catch (err) {
+      $("pw-error").textContent = err.status === 401 ? "Current password is wrong." : err.message;
+      return;
+    }
+    const fullKey = await unwrapVaultKey(encKey, res.iv, res.wrapped, true);
+    const fields = await newPasswordFields(fullKey, pw);
+    await api("/vault/password", { method: "PUT", ...jsonBody({ ...fields, proof: { method: "password", auth } }) });
+    vaultParams.pw_salt = fields.pw_salt;
+    vaultParams.kdf_iterations = fields.kdf_iterations;
     $("form-password").reset();
+    resetMeter("meter-change");
     $("dlg-password").close();
-    window.alert("Master password changed.");
+    $("security-alert").hidden = true;
+    $("main-status").textContent = "Master password changed. Any other devices were logged out.";
   } catch (err) {
     $("pw-error").textContent = err.message;
   } finally {
     setBusy($("btn-pw-save"), false);
+  }
+}
+
+// ================================================================ Passwords
+
+let passwords = [];     // [{ id, created_at, updated_at, entry: { name, username, password, url, notes } }]
+let editingPassId = null;
+let revealedId = null;
+let revealTimer = null;
+
+function selectTab(which) {
+  const docs = which === "docs";
+  $("tab-docs").setAttribute("aria-selected", String(docs));
+  $("tab-pass").setAttribute("aria-selected", String(!docs));
+  $("panel-docs").hidden = !docs;
+  $("panel-pass").hidden = docs;
+}
+
+async function loadPasswords() {
+  $("pw-empty").hidden = false;
+  $("pw-empty").textContent = "Loading…";
+  try {
+    const data = await (await api("/passwords")).json();
+    const gen = sessionGen;
+    const out = [];
+    for (const row of data.passwords) {
+      let entry;
+      try {
+        entry = await decryptJson(keyFor(row.key_epoch), row.iv, row.ct, `pw:${row.id}`);
+      } catch {
+        entry = { name: "(could not decrypt)", broken: true };
+      }
+      out.push({ id: row.id, key_epoch: row.key_epoch, created_at: row.created_at, updated_at: row.updated_at, entry });
+    }
+    if (gen !== sessionGen) return;
+    passwords = out;
+    renderPasswords();
+  } catch (err) {
+    $("pw-empty").textContent = err.message;
+  }
+}
+
+function renderPasswords() {
+  const q = $("pw-search").value.trim().toLowerCase();
+  const visible = passwords
+    .filter((p) => !q || [p.entry.name, p.entry.username, p.entry.url, p.entry.notes].some((v) => v && v.toLowerCase().includes(q)))
+    .sort((a, b) => (a.entry.name || "").localeCompare(b.entry.name || "", undefined, { sensitivity: "base" }));
+  $("pw-list").replaceChildren(...visible.map(passwordItem));
+  $("pw-empty").hidden = visible.length > 0;
+  $("pw-empty").textContent = passwords.length ? "No passwords match your search." : "No passwords saved yet. Click “+ Add password”.";
+}
+
+function passwordItem(p) {
+  const e = p.entry;
+  const li = el("li", { class: "file" + (e.broken ? " broken" : "") });
+  li.append(el("div", { class: "file-icon pw-icon" }, (e.name || "?").trim().charAt(0).toUpperCase() || "?"));
+
+  const main = el("div", { class: "file-main" });
+  main.append(el("div", { class: "file-title" }, e.name || "(no name)"));
+  const sub = [e.username, e.url ? shortUrl(e.url) : null].filter(Boolean);
+  if (sub.length) main.append(el("div", { class: "file-sub" }, sub.join(" · ")));
+  if (e.password) {
+    const shown = revealedId === p.id;
+    main.append(el("div", { class: "pw-secret" + (shown ? " shown" : "") }, shown ? e.password : "••••••••••"));
+  }
+  if (e.notes) main.append(el("div", { class: "file-notes" }, e.notes));
+  li.append(main);
+
+  const actions = el("div", { class: "file-actions" });
+  if (!e.broken) {
+    if (e.username) actions.append(button("Copy user", () => copyText(e.username, "Username copied.")));
+    if (e.password) {
+      actions.append(button("Copy password", () => copyText(e.password, "Password copied. Your clipboard will be cleared in 30 seconds.", true)));
+      actions.append(button(revealedId === p.id ? "Hide" : "Show", () => toggleReveal(p.id)));
+    }
+    const href = safeUrl(e.url);
+    if (href) {
+      const a = el("a", { href, target: "_blank", rel: "noopener noreferrer", class: "btn-link" }, "Open site");
+      actions.append(a);
+    }
+    actions.append(button("Edit", () => openPassDialog(p)));
+  }
+  actions.append(button("Delete", () => deletePassword(p), "danger"));
+  li.append(actions);
+  return li;
+}
+
+function toggleReveal(id) {
+  clearTimeout(revealTimer);
+  revealedId = revealedId === id ? null : id;
+  if (revealedId) {
+    revealTimer = setTimeout(() => { revealedId = null; renderPasswords(); }, 20_000);
+  }
+  renderPasswords();
+}
+
+let clipboardTimer = null;
+async function copyText(text, message, sensitive = false) {
+  try {
+    await navigator.clipboard.writeText(text);
+    $("pw-status").textContent = message;
+    if (sensitive) {
+      clearTimeout(clipboardTimer);
+      clipboardTimer = setTimeout(() => {
+        navigator.clipboard.writeText("").catch(() => {});
+        if ($("pw-status").textContent === message) $("pw-status").textContent = "";
+      }, 30_000);
+    }
+  } catch {
+    $("pw-status").textContent = "Couldn't copy. Use Show and copy it by hand.";
+  }
+}
+
+function openPassDialog(p) {
+  editingPassId = p ? p.id : null;
+  const e = p ? p.entry : {};
+  $("pass-dlg-title").textContent = p ? "Edit password" : "Add password";
+  $("pass-name").value = e.name || "";
+  $("pass-user").value = e.username || "";
+  $("pass-secret").value = e.password || "";
+  $("pass-secret").type = "password";
+  $("btn-pass-toggle").textContent = "Show";
+  $("pass-url").value = e.url || "";
+  $("pass-notes").value = e.notes || "";
+  $("pass-error").textContent = "";
+  $("dlg-pass").showModal();
+  $("pass-name").focus();
+}
+
+async function onPassSave(e) {
+  e.preventDefault();
+  const entry = {
+    name: $("pass-name").value.trim(),
+    username: $("pass-user").value.trim() || null,
+    password: $("pass-secret").value || null,
+    url: $("pass-url").value.trim() || null,
+    notes: $("pass-notes").value.trim() || null,
+  };
+  if (!entry.name) return ($("pass-error").textContent = "Give it a name, e.g. Gmail.");
+  if (!entry.password && !entry.username && !entry.notes) return ($("pass-error").textContent = "Enter a password, username or note.");
+
+  setBusy($("btn-pass-save"), true, "Saving…");
+  try {
+    const id = editingPassId || randomId();
+    const keyEpoch = writeEpoch();
+    const c = await encryptJson(vaultKey, entry, `pw:${id}`);
+    const saved = await (await api(`/passwords/${id}`, { method: "PUT", ...jsonBody({ iv: c.iv, ct: c.ct, key_epoch: keyEpoch }) })).json();
+    const existing = passwords.find((x) => x.id === id);
+    if (existing) Object.assign(existing, { entry, key_epoch: saved.key_epoch, updated_at: saved.updated_at });
+    else passwords.push({ id, entry, key_epoch: saved.key_epoch, created_at: saved.created_at, updated_at: saved.updated_at });
+    $("form-pass").reset();
+    $("dlg-pass").close();
+    $("pw-status").textContent = existing ? "Password updated." : "Password saved.";
+    renderPasswords();
+  } catch (err) {
+    $("pass-error").textContent = err.message;
+  } finally {
+    setBusy($("btn-pass-save"), false);
+  }
+}
+
+async function deletePassword(p) {
+  if (!window.confirm(`Delete the saved password for "${p.entry.name}"? This cannot be undone.`)) return;
+  try {
+    await api(`/passwords/${p.id}`, { method: "DELETE" });
+    passwords = passwords.filter((x) => x.id !== p.id);
+    renderPasswords();
+  } catch (err) {
+    window.alert(`Delete failed: ${err.message}`);
+  }
+}
+
+// Strong random password: 20 characters with upper, lower, digits and symbols.
+function generatePassword(length = 20) {
+  const sets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!@#$%^&*-_=+?"];
+  const all = sets.join("");
+  const pick = (chars) => {
+    const limit = 256 - (256 % chars.length); // avoid modulo bias
+    for (;;) {
+      const [b] = crypto.getRandomValues(new Uint8Array(1));
+      if (b < limit) return chars[b % chars.length];
+    }
+  };
+  const out = sets.map(pick);
+  while (out.length < length) out.push(pick(all));
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out.join("");
+}
+
+function safeUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function shortUrl(url) {
+  const href = safeUrl(url);
+  return href ? new URL(href).hostname.replace(/^www\./, "") : url;
+}
+
+// ================================================================ Security: recovery code, key rotation, devices
+
+const SEC_VIEWS = ["sec-menu", "sec-confirm", "sec-code", "sec-progress", "sec-done"];
+let secAction = null;   // "recovery" | "rotate"
+let secPending = null;  // prepared change, waiting for "I saved the code"
+
+function secView(id) {
+  for (const v of SEC_VIEWS) $(v).hidden = v !== id;
+}
+
+function openSecurity() {
+  secAction = null;
+  secPending = null;
+  secView("sec-menu");
+  $("dlg-security").showModal();
+}
+
+function busyRotation() {
+  if (!pendingEpoch) return false;
+  secView("sec-done");
+  $("sec-done-text").textContent = "A key rotation is still unfinished. Finish it first with the “Finish now” button on the main screen.";
+  $("sec-done-error").textContent = "";
+  return true;
+}
+
+function askPassword(action) {
+  if (busyRotation()) return;
+  secAction = action;
+  $("sec-confirm-text").textContent = action === "rotate"
+    ? "Rotating keys creates a new vault key, re-encrypts every document and password with it, and gives you a new recovery code. Every other device is logged out and forgotten."
+    : "A new recovery code replaces the old one. The old code stops working immediately, and other devices are logged out.";
+  $("sec-go").textContent = action === "rotate" ? "Prepare rotation" : "Create new code";
+  $("sec-pw").value = "";
+  $("sec-error").textContent = "";
+  secView("sec-confirm");
+  $("sec-pw").focus();
+}
+
+// Proves the password with a fresh login; returns the keys needed to re-lock.
+async function freshLogin(pw) {
+  await refreshParams();
+  const { encKey, auth } = await deriveLogin(vaultParams, "password", pw);
+  let res;
+  try {
+    res = await (await api("/login", { method: "POST", ...jsonBody({ method: "password", auth }) })).json();
+  } catch (err) {
+    throw new Error(err.status === 401 ? "Current password is wrong." : err.message);
+  }
+  if (res.pending) throw new Error("A key rotation is still unfinished. Finish it first with the “Finish now” button.");
+  return { encKey, auth, res };
+}
+
+async function onSecConfirm(e) {
+  e.preventDefault();
+  const pw = $("sec-pw").value;
+  if (!pw) return ($("sec-error").textContent = "Enter your master password.");
+  $("sec-error").textContent = "";
+  setBusy($("sec-go"), true, "Checking…");
+  try {
+    const { encKey, auth, res } = await freshLogin(pw);
+    const currentFull = await unwrapVaultKey(encKey, res.iv, res.wrapped, true);
+    if (secAction === "recovery") {
+      const { code, fields } = await newRecoveryFields(currentFull);
+      secPending = { code, body: { ...fields, proof: { method: "password", auth } } };
+    } else {
+      const next = await newVaultKey();
+      const pend = await wrapWithEncKey(encKey, next);
+      const { code, fields } = await newRecoveryFields(next);
+      const old = await sealOldKey(next, currentFull);
+      secPending = {
+        code,
+        nextKey: await toSessionKey(next),
+        body: {
+          proof: { method: "password", auth },
+          pending_pw_iv: pend.iv, pending_pw_wrapped: pend.wrapped,
+          pending_rc_salt: fields.rc_salt, pending_rc_iv: fields.rc_iv, pending_rc_wrapped: fields.rc_wrapped,
+          pending_rc_auth_hash: fields.rc_auth_hash,
+          pending_old_iv: old.iv, pending_old_ct: old.ct,
+        },
+      };
+    }
+    $("sec-pw").value = "";
+    $("sec-code-value").textContent = secPending.code;
+    $("sec-code-saved").checked = false;
+    $("sec-code-continue").disabled = true;
+    $("sec-code-continue").textContent = secAction === "rotate" ? "Start rotation" : "Save new code";
+    $("sec-code-copy").textContent = "Copy";
+    $("sec-code-error").textContent = "";
+    secView("sec-code");
+  } catch (err) {
+    $("sec-error").textContent = err.message;
+  } finally {
+    setBusy($("sec-go"), false);
+  }
+}
+
+async function onSecCodeContinue() {
+  if (!secPending) return;
+  const p = secPending;
+  setBusy($("sec-code-continue"), true, "Saving…");
+  try {
+    if (secAction === "recovery") {
+      await api("/vault/recovery", { method: "PUT", ...jsonBody(p.body) });
+      secPending = null;
+      $("sec-code-value").textContent = "";
+      showSecDone("New recovery code saved. The old code no longer works, and other devices were logged out.");
+      return;
+    }
+    const started = await (await api("/vault/rotate/start", { method: "POST", ...jsonBody(p.body) })).json();
+    secPending = null;
+    $("sec-code-value").textContent = "";
+    keyRing[started.pending_epoch] = p.nextKey;
+    pendingEpoch = started.pending_epoch;
+    vaultKey = p.nextKey;
+    vaultParams.rc_salt = p.body.pending_rc_salt;
+    await rotateWithProgress();
+  } catch (err) {
+    $("sec-code-error").textContent = err.message;
+  } finally {
+    setBusy($("sec-code-continue"), false);
+    $("sec-code-continue").disabled = !$("sec-code-saved").checked;
+  }
+}
+
+function showSecDone(text, error = "") {
+  $("sec-done-text").textContent = text;
+  $("sec-done-error").textContent = error;
+  secView("sec-done");
+}
+
+async function rotateWithProgress() {
+  if (!$("dlg-security").open) $("dlg-security").showModal();
+  secView("sec-progress");
+  $("sec-progress-bar").value = 0;
+  try {
+    await runRotation((text, fraction) => {
+      $("sec-progress-text").textContent = text;
+      if (fraction != null) $("sec-progress-bar").value = Math.round(fraction * 100);
+    });
+    showSecDone("All keys rotated. Everything is now encrypted with a new key, your new recovery code is active, and every other device was logged out and forgotten.");
+  } catch (err) {
+    showSecDone("The key rotation was interrupted. Your data is safe. Press “Finish now” on the main screen to continue.", err.message);
+  }
+  $("rotation-alert").hidden = !pendingEpoch;
+}
+
+// Re-encrypts every item still using an older key, then retires that key.
+// Safe to run again after an interruption: finished items are skipped.
+async function runRotation(report) {
+  const target = pendingEpoch;
+  const newKey = keyRing[target];
+  if (!target || !newKey) throw new Error("No key rotation in progress.");
+  report("Checking your items…", 0);
+  await loadFiles();
+  await loadPasswords();
+  const todoFiles = files.filter((f) => f.key_epoch !== target);
+  const todoPw = passwords.filter((p) => p.key_epoch !== target);
+  const broken = todoFiles.filter((f) => f.meta.broken).length + todoPw.filter((p) => p.entry.broken).length;
+  if (broken) throw new Error(`${broken} item(s) can't be decrypted. Delete them, then press “Finish now”.`);
+  const total = todoFiles.length + todoPw.length;
+  let done = 0;
+  const tick = (label) => report(`Re-encrypting ${label} (${done + 1} of ${total})…`, total ? done / total : 1);
+
+  for (const f of todoFiles) {
+    tick(`“${f.meta.title}”`);
+    lastActivity = Date.now();
+    const data = await fetchDecrypted(f);
+    const { iv, ct } = await encryptBytes(newKey, data, `file:${f.id}`);
+    const m = await encryptJson(newKey, f.meta, `meta:${f.id}`);
+    await api(`/files/${f.id}/rekey`, {
+      method: "PUT",
+      headers: { "X-Meta-Iv": m.iv, "X-Meta-Ct": m.ct, "X-File-Iv": iv, "X-Key-Epoch": String(target) },
+      body: new Blob([ct]),
+    });
+    Object.assign(f, { key_epoch: target, file_iv: iv, meta_iv: m.iv, meta_ct: m.ct });
+    done++;
+  }
+  for (const p of todoPw) {
+    tick(`password “${p.entry.name}”`);
+    lastActivity = Date.now();
+    const c = await encryptJson(newKey, p.entry, `pw:${p.id}`);
+    await api(`/passwords/${p.id}`, { method: "PUT", ...jsonBody({ iv: c.iv, ct: c.ct, key_epoch: target }) });
+    p.key_epoch = target;
+    done++;
+  }
+  report("Retiring the old key…", 1);
+  await api("/vault/rotate/finish", { method: "POST" });
+  setKeys({ [target]: newKey }, target);
+  await refreshParams();
+}
+
+async function onForgetDevices() {
+  setBusy($("sec-forget"), true, "Working…");
+  try {
+    await api("/devices/forget-others", { method: "POST" });
+    showSecDone("Other devices were logged out and forgotten. They'll need your master password again.");
+  } catch (err) {
+    showSecDone("", err.message);
+  } finally {
+    setBusy($("sec-forget"), false);
+  }
+}
+
+function recoveryCodeFile(code) {
+  return `Doc Vault recovery code\nSite: ${location.origin}\nCreated: ${new Date().toLocaleString()}\n\n${code}\n\nThis code ALONE can unlock your vault and read everything in it.\nTreat it like the key to your house: keep it on paper or offline, never in email, chat, photos or cloud notes.\nIf someone may have seen it, open Security in Doc Vault and create a new recovery code (or rotate all keys if they may have got in).\n`;
+}
+
+function downloadText(text, filename) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  const a = el("a", { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function copyCode(code, buttonId) {
+  try {
+    await navigator.clipboard.writeText(code);
+    $(buttonId).textContent = "Copied ✓";
+  } catch {
+    $(buttonId).textContent = "Copy failed — select it manually";
   }
 }
 
@@ -559,35 +1236,75 @@ function wireEvents() {
   $("btn-back-unlock").addEventListener("click", () => show("screen-unlock"));
   $("chk-saved").addEventListener("change", (e) => ($("btn-recovery-continue").disabled = !e.target.checked));
   $("btn-recovery-continue").addEventListener("click", onRecoveryContinue);
-  $("btn-copy-code").addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText($("recovery-code").textContent);
-      $("btn-copy-code").textContent = "Copied ✓";
-    } catch {
-      $("btn-copy-code").textContent = "Copy failed — select it manually";
-    }
-  });
-  $("btn-download-code").addEventListener("click", () => {
-    const text = `Doc Vault recovery code\nSite: ${location.origin}\nCreated: ${new Date().toLocaleString()}\n\n${$("recovery-code").textContent}\n\nKeep this offline and private. Anyone with this code AND your Cloudflare login can open your vault.\n`;
-    const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-    const a = el("a", { href: url, download: "doc-vault-recovery-code.txt" });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  });
+  $("btn-copy-code").addEventListener("click", () => copyCode($("recovery-code").textContent, "btn-copy-code"));
+  $("btn-download-code").addEventListener("click", () => downloadText(recoveryCodeFile($("recovery-code").textContent), "doc-vault-recovery-code.txt"));
 
-  $("btn-lock").addEventListener("click", lock);
-  $("btn-change-pw").addEventListener("click", () => {
+  $("btn-lock").addEventListener("click", () => lock());
+  const openChangePassword = () => {
     $("form-password").reset();
+    resetMeter("meter-change");
     $("pw-error").textContent = "";
     $("dlg-password").showModal();
+    loadZxcvbn().catch(() => {});
+  };
+  $("btn-change-pw").addEventListener("click", openSecurity);
+  $("btn-security-change").addEventListener("click", openChangePassword);
+
+  // Security dialog
+  $("btn-sec-close").addEventListener("click", () => $("dlg-security").close());
+  $("dlg-security").addEventListener("close", () => {
+    secPending = null;
+    $("sec-code-value").textContent = "";
+    $("sec-pw").value = "";
   });
+  $("dlg-security").addEventListener("cancel", (e) => {
+    if (!$("sec-progress").hidden) e.preventDefault(); // don't close mid-rotation
+  });
+  $("sec-change-pw").addEventListener("click", () => {
+    if (busyRotation()) return;
+    $("dlg-security").close();
+    openChangePassword();
+  });
+  $("sec-new-rc").addEventListener("click", () => askPassword("recovery"));
+  $("sec-rotate").addEventListener("click", () => askPassword("rotate"));
+  $("sec-forget").addEventListener("click", onForgetDevices);
+  $("sec-back").addEventListener("click", () => secView("sec-menu"));
+  $("sec-confirm").addEventListener("submit", onSecConfirm);
+  $("sec-code-saved").addEventListener("change", (e) => ($("sec-code-continue").disabled = !e.target.checked));
+  $("sec-code-continue").addEventListener("click", onSecCodeContinue);
+  $("sec-code-cancel").addEventListener("click", () => {
+    secPending = null;
+    $("sec-code-value").textContent = "";
+    secView("sec-menu");
+  });
+  $("sec-code-copy").addEventListener("click", () => copyCode($("sec-code-value").textContent, "sec-code-copy"));
+  $("sec-code-download").addEventListener("click", () => downloadText(recoveryCodeFile($("sec-code-value").textContent), "doc-vault-recovery-code.txt"));
+  $("sec-done-ok").addEventListener("click", () => $("dlg-security").close());
+  $("btn-rotation-resume").addEventListener("click", () => rotateWithProgress());
   $("btn-pw-cancel").addEventListener("click", () => $("dlg-password").close());
   $("btn-edit-cancel").addEventListener("click", () => $("dlg-edit").close());
   $("btn-preview-close").addEventListener("click", closePreview);
   $("dlg-preview").addEventListener("close", closePreview);
   $("btn-preview-download").addEventListener("click", () => previewState && downloadFile(previewState.file, previewState.data));
+
+  $("tab-docs").addEventListener("click", () => selectTab("docs"));
+  $("tab-pass").addEventListener("click", () => selectTab("pass"));
+  $("btn-add-pass").addEventListener("click", () => openPassDialog(null));
+  $("btn-pass-cancel").addEventListener("click", () => $("dlg-pass").close());
+  $("form-pass").addEventListener("submit", onPassSave);
+  $("pw-search").addEventListener("input", renderPasswords);
+  $("btn-pass-toggle").addEventListener("click", () => {
+    const input = $("pass-secret");
+    input.type = input.type === "password" ? "text" : "password";
+    $("btn-pass-toggle").textContent = input.type === "password" ? "Show" : "Hide";
+  });
+  $("btn-pass-generate").addEventListener("click", () => {
+    const input = $("pass-secret");
+    if (input.value && !window.confirm("Replace the current password with a new random one?")) return;
+    input.value = generatePassword();
+    input.type = "text";
+    $("btn-pass-toggle").textContent = "Hide";
+  });
 
   $("search").addEventListener("input", render);
   $("filter-category").addEventListener("change", render);
@@ -616,7 +1333,7 @@ function wireEvents() {
     window.addEventListener(ev, () => (lastActivity = Date.now()), { passive: true });
   }
   setInterval(() => {
-    if (vaultKey && Date.now() - lastActivity > AUTO_LOCK_MS) lock();
+    if (vaultKey && Date.now() - lastActivity > AUTO_LOCK_MS) lock("Locked after 10 minutes without activity.");
   }, 15_000);
 }
 
