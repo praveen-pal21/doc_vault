@@ -1,0 +1,16 @@
+{
+  "name": "doc-vault",
+  "version": "1.0.0",
+  "description": "Personal encrypted document vault on Cloudflare Workers, R2 and D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate": "wrangler d1 migrations apply doc-vault-db --remote",
+    "db:migrate:local": "wrangler d1 migrations apply doc-vault-db --local"
+  },
+  "devDependencies": {
+    "wrangler": "^4.168.0"
+  },
+  "private": true,
+  "type": "module"
+}

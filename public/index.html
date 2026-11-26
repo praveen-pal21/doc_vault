@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Doc Vault</title>
+  <meta name="theme-color" content="#2563eb">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <!-- use-credentials: the manifest must be fetched with the Cloudflare Access login cookie -->
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22"> Doc Vault</div>
+    <div id="topbar-actions" class="topbar-actions" hidden>
+      <span id="usage" class="usage"></span>
+      <button type="button" id="btn-change-pw" class="ghost">Change password</button>
+      <button type="button" id="btn-lock" class="ghost">Lock</button>
+    </div>
+  </header>
+
+  <main>
+    <noscript><p class="card narrow">Doc Vault needs JavaScript to encrypt your files.</p></noscript>
+
+    <!-- Loading -->
+    <section id="screen-loading" class="screen card narrow">
+      <p id="loading-text">Loading…</p>
+    </section>
+
+    <!-- First-time setup -->
+    <section id="screen-setup" class="screen card narrow" hidden>
+      <h1>Create your vault</h1>
+      <p>Choose a <strong>master password</strong>. Your files are encrypted with it on this device before they are uploaded. Cloudflare, and anyone else, sees only scrambled data.</p>
+      <form id="form-setup" novalidate>
+        <label>Master password
+          <input type="password" id="setup-pw" autocomplete="new-password" required>
+        </label>
+        <label>Confirm master password
+          <input type="password" id="setup-pw2" autocomplete="new-password" required>
+        </label>
+        <p class="hint">At least 12 characters. A short sentence you'll remember works well.</p>
+        <p class="error" id="setup-error" role="alert"></p>
+        <button type="submit" class="primary" id="btn-setup">Create vault</button>
+      </form>
+    </section>
+
+    <!-- Recovery code (shown once) -->
+    <section id="screen-recovery-code" class="screen card narrow" hidden>
+      <h1>Save your recovery code</h1>
+      <p>If you forget your master password, this code is the <strong>only</strong> way back in. Write it on paper or store it offline. It won't be shown again.</p>
+      <code id="recovery-code" class="recovery-code"></code>
+      <div class="row">
+        <button type="button" id="btn-copy-code">Copy</button>
+        <button type="button" id="btn-download-code">Download as .txt</button>
+      </div>
+      <label class="check"><input type="checkbox" id="chk-saved"> I have saved my recovery code somewhere safe</label>
+      <button type="button" class="primary" id="btn-recovery-continue" disabled>Continue to my vault</button>
+    </section>
+
+    <!-- Unlock -->
+    <section id="screen-unlock" class="screen card narrow" hidden>
+      <h1>Unlock your vault</h1>
+      <form id="form-unlock" novalidate>
+        <label>Master password
+          <input type="password" id="unlock-pw" autocomplete="current-password" required>
+        </label>
+        <p class="error" id="unlock-error" role="alert"></p>
+        <button type="submit" class="primary" id="btn-unlock">Unlock</button>
+      </form>
+      <button type="button" class="link" id="btn-forgot">Forgot your password? Use your recovery code</button>
+    </section>
+
+    <!-- Recover with code -->
+    <section id="screen-recover" class="screen card narrow" hidden>
+      <h1>Reset password with recovery code</h1>
+      <form id="form-recover" novalidate>
+        <label>Recovery code
+          <input type="text" id="recover-code" autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" required>
+        </label>
+        <label>New master password
+          <input type="password" id="recover-pw" autocomplete="new-password" required>
+        </label>
+        <label>Confirm new master password
+          <input type="password" id="recover-pw2" autocomplete="new-password" required>
+        </label>
+        <p class="error" id="recover-error" role="alert"></p>
+        <button type="submit" class="primary" id="btn-recover">Reset and unlock</button>
+      </form>
+      <button type="button" class="link" id="btn-back-unlock">Back to unlock</button>
+    </section>
+
+    <!-- Main vault -->
+    <section id="screen-main" class="screen" hidden>
+      <div id="alerts"></div>
+
+      <section class="card">
+        <h2>Upload documents</h2>
+        <form id="form-upload" novalidate>
+          <div id="dropzone" class="dropzone">
+            <p><strong>Drop files here</strong> or <label class="link-label">choose files<input type="file" id="file-input" multiple class="visually-hidden"></label></p>
+            <p class="camera-row"><label class="camera-btn">📷 Take photo<input type="file" id="camera-input" accept="image/*" capture="environment" class="visually-hidden"></label></p>
+            <p class="hint">Up to 50 MB per file. Encrypted on this device before upload.</p>
+            <ul id="selected-files" class="selected-files"></ul>
+          </div>
+          <div class="grid">
+            <label>Title <span class="optional">(optional)</span>
+              <input type="text" id="up-title" maxlength="120" placeholder="Uses the file name if empty">
+            </label>
+            <label>Category
+              <select id="up-category"></select>
+            </label>
+            <label>Expiry date <span class="optional">(optional)</span>
+              <input type="date" id="up-expiry">
+            </label>
+            <label class="span-2">Notes <span class="optional">(optional)</span>
+              <textarea id="up-notes" maxlength="500" rows="2" placeholder="e.g. document number, where the original is kept"></textarea>
+            </label>
+          </div>
+          <progress id="up-progress" max="100" value="0" hidden></progress>
+          <p class="status" id="up-status" aria-live="polite"></p>
+          <p class="error" id="up-error" role="alert"></p>
+          <button type="submit" class="primary" id="btn-upload" disabled>Encrypt &amp; upload</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="toolbar">
+          <h2>My documents</h2>
+          <input type="search" id="search" placeholder="Search title, file name, notes" aria-label="Search documents">
+          <select id="filter-category" aria-label="Filter by category"><option value="">All categories</option></select>
+        </div>
+        <p id="list-empty" class="empty" hidden></p>
+        <ul id="file-list" class="file-list"></ul>
+      </section>
+    </section>
+  </main>
+
+  <!-- Preview -->
+  <dialog id="dlg-preview" class="dlg-wide">
+    <div class="dlg-head">
+      <h2 id="preview-title"></h2>
+      <button type="button" class="ghost" id="btn-preview-close" aria-label="Close">✕</button>
+    </div>
+    <div id="preview-body" class="preview-body"></div>
+    <div class="dlg-foot">
+      <button type="button" id="btn-preview-download">Download</button>
+    </div>
+  </dialog>
+
+  <!-- Edit details -->
+  <dialog id="dlg-edit">
+    <form id="form-edit" method="dialog" novalidate>
+      <h2>Edit details</h2>
+      <label>Title <input type="text" id="edit-title" maxlength="120" required></label>
+      <label>Category <select id="edit-category"></select></label>
+      <label>Expiry date <span class="optional">(optional)</span> <input type="date" id="edit-expiry"></label>
+      <label>Notes <span class="optional">(optional)</span> <textarea id="edit-notes" maxlength="500" rows="3"></textarea></label>
+      <p class="error" id="edit-error" role="alert"></p>
+      <div class="dlg-foot">
+        <button type="button" id="btn-edit-cancel">Cancel</button>
+        <button type="submit" class="primary" id="btn-edit-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Change password -->
+  <dialog id="dlg-password">
+    <form id="form-password" method="dialog" novalidate>
+      <h2>Change master password</h2>
+      <label>Current password <input type="password" id="pw-current" autocomplete="current-password" required></label>
+      <label>New password <input type="password" id="pw-new" autocomplete="new-password" required></label>
+      <label>Confirm new password <input type="password" id="pw-new2" autocomplete="new-password" required></label>
+      <p class="hint">Your recovery code keeps working after a password change.</p>
+      <p class="error" id="pw-error" role="alert"></p>
+      <div class="dlg-foot">
+        <button type="button" id="btn-pw-cancel">Cancel</button>
+        <button type="submit" class="primary" id="btn-pw-save">Change password</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

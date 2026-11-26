@@ -1,0 +1,41 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "doc-vault",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-06-01",
+
+  // Serve on <name>.<your-subdomain>.workers.dev. Preview URLs are turned off
+  // so there is no second, unprotected address for the app.
+  "workers_dev": true,
+  "preview_urls": false,
+
+  // The Worker runs first for EVERY request (pages and API), so the
+  // Cloudflare Access login check covers the whole site.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+
+  "r2_buckets": [
+    { "binding": "DOCS", "bucket_name": "doc-vault-files" }
+  ],
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "doc-vault-db",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Fill these in after setting up Cloudflare Access (see README.md).
+  "vars": {
+    "TEAM_DOMAIN": "",
+    "POLICY_AUD": "",
+    "OWNER_EMAIL": ""
+  },
+
+  "observability": { "enabled": true }
+}
