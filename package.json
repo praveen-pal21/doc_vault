@@ -1,7 +1,7 @@
 {
   "name": "doc-vault",
   "version": "1.0.0",
-  "description": "Personal encrypted document vault on Cloudflare Workers, R2 and D1",
+  "description": "Personal encrypted document vault on Cloudflare Workers, KV and D1",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

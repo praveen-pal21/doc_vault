@@ -5,20 +5,21 @@
   "compatibility_date": "2025-06-01",
 
   // Serve on <name>.<your-subdomain>.workers.dev. Preview URLs are turned off
-  // so there is no second, unprotected address for the app.
+  // so there is no second address for the app.
   "workers_dev": true,
   "preview_urls": false,
 
-  // The Worker runs first for EVERY request (pages and API), so the
-  // Cloudflare Access login check covers the whole site.
+  // The Worker runs first for every request so security headers (and the
+  // optional Cloudflare Access check) apply to the whole site.
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
     "run_worker_first": true
   },
 
-  "r2_buckets": [
-    { "binding": "DOCS", "bucket_name": "doc-vault-files" }
+  // Encrypted files are stored in Workers KV (free: 1 GB, no card needed).
+  "kv_namespaces": [
+    { "binding": "DOCS", "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" }
   ],
 
   "d1_databases": [
@@ -30,7 +31,8 @@
     }
   ],
 
-  // Fill these in after setting up Cloudflare Access (see README.md).
+  // OPTIONAL extra login layer with Cloudflare Access (Zero Trust).
+  // Leave all three empty to not use it. See README.md.
   "vars": {
     "TEAM_DOMAIN": "",
     "POLICY_AUD": "",

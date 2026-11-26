@@ -1,10 +1,10 @@
 import {
-  createVault, unlockWithPassword, changePassword, recoverWithCode,
+  createVault, unlockWithPassword, changePassword, recoverWithCode, getAuthToken,
   encryptBytes, decryptBytes, encryptJson, decryptJson, randomId,
 } from "/crypto.js";
 
 const CATEGORIES = ["Identity", "Finance", "Medical", "Education", "Property", "Vehicle", "Insurance", "Work", "Other"];
-const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_FILE_BYTES = 24 * 1024 * 1024;
 const MIN_PASSWORD = 12;
 const AUTO_LOCK_MS = 10 * 60 * 1000;
 const EXPIRY_WARN_DAYS = 60;
@@ -13,6 +13,7 @@ const $ = (id) => document.getElementById(id);
 
 let vaultRecord = null; // wrapped keys from the server (safe to hold)
 let vaultKey = null;    // CryptoKey while unlocked, null when locked
+let authToken = null;   // server access token while unlocked
 let files = [];         // [{ id, size, created_at, file_iv, meta }]
 let storageLimit = 9 * 1024 ** 3;
 let selectedFiles = [];
@@ -28,7 +29,7 @@ async function api(path, options = {}) {
     res = await fetch(`/api${path}`, {
       ...options,
       credentials: "same-origin",
-      headers: { "X-Vault-Client": "1", ...(options.headers || {}) },
+      headers: { "X-Vault-Client": "1", ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}), ...(options.headers || {}) },
     });
   } catch {
     throw new Error("Network error. Your login may have expired — reload the page.");
@@ -50,6 +51,7 @@ function uploadWithProgress(id, body, headers, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", `/api/files/${id}`);
     xhr.setRequestHeader("X-Vault-Client", "1");
+    if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
     for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     xhr.onload = () => {
@@ -119,10 +121,12 @@ async function onSetup(e) {
 
   setBusy($("btn-setup"), true, "Creating…");
   try {
-    const { record, recoveryCode, key } = await createVault(pw);
+    const created = await createVault(pw);
+    const { record, recoveryCode, key } = created;
     await api("/vault", { method: "POST", ...jsonBody(record) });
     vaultRecord = record;
     vaultKey = key;
+    authToken = created.authToken;
     $("form-setup").reset();
     $("recovery-code").textContent = recoveryCode;
     $("chk-saved").checked = false;
@@ -147,7 +151,9 @@ async function onUnlock(e) {
   if (!pw) return;
   setBusy($("btn-unlock"), true, "Unlocking…");
   try {
-    vaultKey = await unlockWithPassword(vaultRecord, pw);
+    const key = await unlockWithPassword(vaultRecord, pw);
+    authToken = await getAuthToken(key, vaultRecord);
+    vaultKey = key;
     $("form-unlock").reset();
     enterVault();
   } catch {
@@ -175,12 +181,14 @@ async function onRecover(e) {
     return;
   }
   try {
+    authToken = await getAuthToken(result.key, vaultRecord);
     await api("/vault", { method: "PUT", ...jsonBody(result.update) });
     Object.assign(vaultRecord, result.update);
     vaultKey = result.key;
     $("form-recover").reset();
     enterVault();
   } catch (err) {
+    authToken = null;
     $("recover-error").textContent = err.message;
   } finally {
     setBusy($("btn-recover"), false);
@@ -195,6 +203,7 @@ function enterVault() {
 
 function lock() {
   vaultKey = null;
+  authToken = null;
   files = [];
   selectedFiles = [];
   closePreview();
@@ -314,7 +323,7 @@ function setSelectedFiles(list) {
   const ul = $("selected-files");
   ul.replaceChildren(...selectedFiles.map((f) => {
     const tooBig = f.size > MAX_FILE_BYTES;
-    return el("li", { class: tooBig ? "too-big" : "" }, `${f.name} — ${formatBytes(f.size)}${tooBig ? " (too large, max 50 MB)" : ""}`);
+    return el("li", { class: tooBig ? "too-big" : "" }, `${f.name} — ${formatBytes(f.size)}${tooBig ? " (too large, max 24 MB)" : ""}`);
   }));
   $("up-title").disabled = selectedFiles.length > 1;
   $("up-title").placeholder = selectedFiles.length > 1 ? "Each file uses its own name" : "Uses the file name if empty";
@@ -370,7 +379,7 @@ async function onUpload(e) {
   progress.hidden = true;
   $("up-status").textContent = done ? `Uploaded ${done} file${done === 1 ? "" : "s"}.` : "";
   const problems = [...errors];
-  if (skipped) problems.push(`${skipped} file${skipped === 1 ? " was" : "s were"} skipped for being over 50 MB.`);
+  if (skipped) problems.push(`${skipped} file${skipped === 1 ? " was" : "s were"} skipped for being over 24 MB.`);
   $("up-error").textContent = problems.join(" ");
   $("form-upload").reset();
   $("up-category").value = category;

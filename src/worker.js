@@ -1,11 +1,18 @@
 // Doc Vault — Cloudflare Worker
 //
-// Every request must carry a valid Cloudflare Access login (JWT), checked
-// here on top of Access itself. The Worker only ever handles ENCRYPTED data:
-// files and their details are encrypted in the browser before upload.
+// The Worker only ever handles ENCRYPTED data: files and their details are
+// encrypted in the browser before upload.
+//
+// Login: every API call (except reading the wrapped-key record and first-time
+// setup) needs the vault's access token. The token is random, stored
+// encrypted with the vault key, so only someone who knows the master password
+// (or recovery code) can obtain it. The server keeps only its SHA-256 hash.
+//
+// Optional extra layer: if TEAM_DOMAIN and POLICY_AUD are set, every request
+// must also carry a valid Cloudflare Access login.
 
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024 + 1024; // 50 MB file + encryption overhead
-const STORAGE_LIMIT_BYTES = 9 * 1024 ** 3; // stay under R2's 10 GB free tier
+const MAX_UPLOAD_BYTES = 24 * 1024 * 1024 + 1024; // 24 MB file + encryption overhead (KV max value is 25 MiB)
+const STORAGE_LIMIT_BYTES = 900 * 1024 ** 2; // stay under Workers KV's 1 GB free tier
 const MAX_JSON_BYTES = 64 * 1024;
 const ID_RE = /^[0-9a-f]{32}$/;
 
@@ -50,6 +57,14 @@ async function handleApi(request, env, url) {
   if (parts[1] === "vault" && parts.length === 2) {
     if (method === "GET") return getVault(env);
     if (method === "POST") return createVault(request, env);
+  }
+
+  // Everything below needs the vault access token.
+  if (!(await hasValidToken(request, env))) {
+    return json({ error: "Not authorized. Unlock your vault again." }, 401);
+  }
+
+  if (parts[1] === "vault" && parts.length === 2) {
     if (method === "PUT") return updateVaultPassword(request, env);
     return methodNotAllowed();
   }
@@ -79,23 +94,35 @@ async function handleApi(request, env, url) {
 async function getVault(env) {
   const row = await env.DB.prepare("SELECT * FROM vault WHERE id = 1").first();
   if (!row) return json({ error: "not_initialized" }, 404);
-  const { id, created_at, updated_at, ...record } = row;
+  const { id, created_at, updated_at, auth_hash, ...record } = row;
   return json(record);
 }
 
 async function createVault(request, env) {
   const body = await readJson(request);
   if (!body) return json({ error: "Invalid JSON" }, 400);
-  const fields = ["pw_salt", "pw_iv", "pw_wrapped", "rc_salt", "rc_iv", "rc_wrapped"];
-  if (body.version !== 1 || !validIterations(body.kdf_iterations) || !fields.every((f) => isB64(body[f], 512))) {
+  const fields = ["pw_salt", "pw_iv", "pw_wrapped", "rc_salt", "rc_iv", "rc_wrapped", "auth_iv", "auth_ct"];
+  if (
+    body.version !== 1 ||
+    !validIterations(body.kdf_iterations) ||
+    !fields.every((f) => isB64(body[f], 512)) ||
+    typeof body.auth_hash !== "string" ||
+    !/^[0-9a-f]{64}$/.test(body.auth_hash)
+  ) {
     return json({ error: "Invalid vault data" }, 400);
   }
   const now = Date.now();
   const result = await env.DB.prepare(
-    `INSERT INTO vault (id, version, kdf_iterations, pw_salt, pw_iv, pw_wrapped, rc_salt, rc_iv, rc_wrapped, created_at, updated_at)
-     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`
+    `INSERT INTO vault (id, version, kdf_iterations, pw_salt, pw_iv, pw_wrapped, rc_salt, rc_iv, rc_wrapped, auth_iv, auth_ct, auth_hash, created_at, updated_at)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`
   )
-    .bind(body.version, body.kdf_iterations, body.pw_salt, body.pw_iv, body.pw_wrapped, body.rc_salt, body.rc_iv, body.rc_wrapped, now, now)
+    .bind(
+      body.version, body.kdf_iterations,
+      body.pw_salt, body.pw_iv, body.pw_wrapped,
+      body.rc_salt, body.rc_iv, body.rc_wrapped,
+      body.auth_iv, body.auth_ct, body.auth_hash,
+      now, now
+    )
     .run();
   if (!result.meta.changes) return json({ error: "Vault already exists" }, 409);
   return json({ ok: true }, 201);
@@ -128,7 +155,7 @@ async function listFiles(env) {
 async function uploadFile(request, env, id) {
   const length = Number(request.headers.get("Content-Length"));
   if (!Number.isInteger(length) || length <= 16) return json({ error: "Missing or invalid Content-Length" }, 411);
-  if (length > MAX_UPLOAD_BYTES) return json({ error: "File is too large (max 50 MB)" }, 413);
+  if (length > MAX_UPLOAD_BYTES) return json({ error: "File is too large (max 24 MB)" }, 413);
 
   const metaIv = request.headers.get("X-Meta-Iv");
   const metaCt = request.headers.get("X-Meta-Ct");
@@ -142,17 +169,13 @@ async function uploadFile(request, env, id) {
 
   const { total } = await env.DB.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM files").first();
   if (total + length > STORAGE_LIMIT_BYTES) {
-    return json({ error: "Storage limit reached (9 GB). Delete some files first." }, 507);
+    return json({ error: "Storage limit reached (900 MB). Delete some files first." }, 507);
   }
 
+  const data = await request.arrayBuffer();
+  if (data.byteLength !== length) return json({ error: "Upload incomplete" }, 400);
   const key = objectKey(id);
-  const obj = await env.DOCS.put(key, request.body, {
-    httpMetadata: { contentType: "application/octet-stream" },
-  });
-  if (!obj || obj.size !== length) {
-    await env.DOCS.delete(key);
-    return json({ error: "Upload incomplete" }, 400);
-  }
+  await env.DOCS.put(key, data);
 
   const now = Date.now();
   try {
@@ -190,34 +213,54 @@ async function deleteFile(env, id) {
 }
 
 async function downloadFile(env, id) {
-  const obj = await env.DOCS.get(objectKey(id));
-  if (!obj) return json({ error: "Not found" }, 404);
-  return new Response(obj.body, {
+  const data = await env.DOCS.get(objectKey(id), { type: "arrayBuffer" });
+  if (!data) return json({ error: "Not found" }, 404);
+  return new Response(data, {
     headers: {
       "Content-Type": "application/octet-stream",
-      "Content-Length": String(obj.size),
+      "Content-Length": String(data.byteLength),
     },
   });
 }
 
 // ---------------------------------------------------------------- Auth
 
+async function hasValidToken(request, env) {
+  const header = request.headers.get("Authorization") || "";
+  const match = /^Bearer ([A-Za-z0-9+/]{43}=)$/.exec(header);
+  if (!match) return false;
+  const row = await env.DB.prepare("SELECT auth_hash FROM vault WHERE id = 1").first();
+  if (!row || !row.auth_hash) return false;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(match[1]));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return timingSafeEqual(hex, row.auth_hash);
+}
+
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 let jwksCache = { keys: [], fetchedAt: 0 };
 
+// Optional Cloudflare Access check (only when TEAM_DOMAIN and POLICY_AUD are set).
 async function authenticate(request, env, url) {
-  // Local development only: .dev.vars sets DEV_BYPASS_AUTH, which is never
-  // deployed, and it only applies to localhost.
-  if (env.DEV_BYPASS_AUTH === "true" && (url.hostname === "localhost" || url.hostname === "127.0.0.1")) {
-    return { ok: true, email: "dev@localhost" };
-  }
-
   const team = String(env.TEAM_DOMAIN || "")
     .trim()
     .replace(/^https?:\/\//, "")
     .replace(/\/+$/, "");
   const aud = String(env.POLICY_AUD || "").trim();
+  if (!team && !aud) return { ok: true, email: null }; // Access not used
   if (!team || !aud) {
-    return { ok: false, status: 503, error: "Cloudflare Access is not configured yet (set TEAM_DOMAIN and POLICY_AUD)." };
+    return { ok: false, status: 503, error: "Cloudflare Access is half-configured: set both TEAM_DOMAIN and POLICY_AUD, or neither." };
+  }
+
+  // Local development only: .dev.vars sets DEV_BYPASS_AUTH, which is never
+  // deployed, and it only applies to localhost.
+  if (env.DEV_BYPASS_AUTH === "true" && (url.hostname === "localhost" || url.hostname === "127.0.0.1")) {
+    return { ok: true, email: "dev@localhost" };
   }
 
   const token = request.headers.get("Cf-Access-Jwt-Assertion") || getCookie(request, "CF_Authorization");

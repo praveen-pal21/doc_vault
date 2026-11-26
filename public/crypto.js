@@ -111,16 +111,33 @@ export async function createVault(password) {
   const recoveryCode = makeRecoveryCode();
   const pw = await wrapVaultKey(vaultKey, password, KDF_ITERATIONS);
   const rc = await wrapVaultKey(vaultKey, normalizeRecoveryCode(recoveryCode), KDF_ITERATIONS);
+
+  // Access token for the server: random, stored encrypted with the vault key.
+  // The server only gets its SHA-256 hash.
+  const authToken = toB64(randomBytes(32));
+  const auth = await encryptBytes(vaultKey, enc.encode(authToken), AUTH_AAD);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(authToken)));
+
   return {
     record: {
       version: 1,
       kdf_iterations: KDF_ITERATIONS,
       pw_salt: pw.salt, pw_iv: pw.iv, pw_wrapped: pw.wrapped,
       rc_salt: rc.salt, rc_iv: rc.iv, rc_wrapped: rc.wrapped,
+      auth_iv: auth.iv, auth_ct: toB64(auth.ct),
+      auth_hash: Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join(""),
     },
     recoveryCode,
+    authToken,
     key: await toSessionKey(vaultKey),
   };
+}
+
+const AUTH_AAD = "doc-vault:auth-token:v1";
+
+/** Decrypts the server access token with the unlocked vault key. */
+export async function getAuthToken(key, record) {
+  return dec.decode(await decryptBytes(key, record.auth_iv, fromB64(record.auth_ct), AUTH_AAD));
 }
 
 /** Throws if the password is wrong. */

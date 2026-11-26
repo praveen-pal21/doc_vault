@@ -11,12 +11,17 @@ CREATE TABLE IF NOT EXISTS vault (
   rc_salt        TEXT NOT NULL,
   rc_iv          TEXT NOT NULL,
   rc_wrapped     TEXT NOT NULL,
+  -- Access token: random, stored encrypted with the vault key (auth_iv/auth_ct).
+  -- The server keeps only its SHA-256 hash to check requests.
+  auth_iv        TEXT NOT NULL,
+  auth_ct        TEXT NOT NULL,
+  auth_hash      TEXT NOT NULL,
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL
 );
 
 -- One row per document. Title, file name, category, expiry date and notes
--- are all inside meta_ct (encrypted). The file itself lives in R2, encrypted.
+-- are all inside meta_ct (encrypted). The file itself lives in Workers KV, encrypted.
 CREATE TABLE IF NOT EXISTS files (
   id         TEXT PRIMARY KEY,
   meta_iv    TEXT NOT NULL,
